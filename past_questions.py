@@ -189,6 +189,44 @@ def _apply_fixes(data: list, fixes: list, slug: str, year: int) -> list:
     return [by_num[k] for k in sorted(by_num)]
 
 
+def _explode_options(options: dict) -> dict:
+    """Repair options glued together on one line, e.g.
+         B: "crops, temperature and humidity C. pests, beneficial insects and water D. crops, water and soil."
+    Looks inside each option for the NEXT letter in sequence ("C." after B) and
+    cuts there. A letter that already exists as its own option is never split,
+    so correct questions pass through unchanged."""
+    if not isinstance(options, dict) or not options:
+        return options
+    top = "E" if "E" in options else "D"
+    new = {}
+    for letter, txt in options.items():
+        txt = str(txt)
+        cur, rest = letter, txt
+        while len(cur) == 1 and "A" <= cur <= "E":
+            nxt = chr(ord(cur) + 1)
+            if nxt > top or nxt in options:
+                break
+            m = re.search(r"(?<=\s)%s[.)]\s+(?=\S)" % nxt, rest)
+            if not m:
+                break
+            new[cur] = " ".join(rest[: m.start()].split())
+            cur, rest = nxt, rest[m.end():]
+        new[cur] = " ".join(rest.split()) if cur != letter else txt
+    return new
+
+
+def _fix_glued_options(data: list) -> list:
+    """Applied to every paper as it is loaded, so papers already on the server
+    are repaired without re-parsing or re-uploading any JSON."""
+    for q in data:
+        if not isinstance(q, dict):
+            continue
+        fixed = _explode_options(q.get("options"))
+        if fixed != q.get("options"):
+            q["options"] = fixed
+    return data
+
+
 def _load(subject: str, year: int) -> list:
     slug = _slug(subject)
     path = DATA_DIR / f"{slug}_{year}.json"
@@ -206,6 +244,7 @@ def _load(subject: str, year: int) -> list:
     except Exception as e:
         log.error(f"past_questions: could not read {path.name}: {e!r}")
         return []
+    data = _fix_glued_options(data)        # 'B. x C. y D. z' glued on one line -> separate options
     try:
         fixes = _read_fixes(slug, year)
         if fixes:
