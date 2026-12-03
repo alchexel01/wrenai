@@ -150,8 +150,8 @@ def _answers_for(slug: str, year: int) -> dict:
     return out
 
 
-def _read_fixes(slug: str, year: int) -> list:
-    path = DATA_DIR / "fixes" / f"{slug}_{year}.json"
+def _read_fixes(slug: str, year: int, folder: str = "fixes") -> list:
+    path = DATA_DIR / folder / f"{slug}_{year}.json"
     if not path.is_file():
         return []
     data = _read_json(path)
@@ -189,6 +189,15 @@ def _apply_fixes(data: list, fixes: list, slug: str, year: int) -> list:
     return [by_num[k] for k in sorted(by_num)]
 
 
+# Word saves Wingdings arrows as the private-use character U+F080. The app's font
+# cannot draw it (it shows as a box), so it is turned into a plain "->" here.
+_PUA_RE = re.compile(r"\s*[\ue000-\uf8ff]\s*")
+
+
+def _clean_glyphs(text: str) -> str:
+    return _PUA_RE.sub(" -> ", text).strip() if _PUA_RE.search(text) else text
+
+
 def _explode_options(options: dict) -> dict:
     """Repair options glued together on one line, e.g.
          B: "crops, temperature and humidity C. pests, beneficial insects and water D. crops, water and soil."
@@ -221,7 +230,12 @@ def _fix_glued_options(data: list) -> list:
     for q in data:
         if not isinstance(q, dict):
             continue
-        fixed = _explode_options(q.get("options"))
+        if isinstance(q.get("question"), str):
+            q["question"] = _clean_glyphs(q["question"])
+        opts = q.get("options")
+        if isinstance(opts, dict):
+            opts = {k: _clean_glyphs(v) if isinstance(v, str) else v for k, v in opts.items()}
+        fixed = _explode_options(opts)
         if fixed != q.get("options"):
             q["options"] = fixed
     return data
@@ -234,8 +248,10 @@ def _load(subject: str, year: int) -> list:
         return []
     apath = DATA_DIR / "answers" / f"{slug}_{year}.json"
     fpath = DATA_DIR / "fixes" / f"{slug}_{year}.json"
+    rpath = DATA_DIR / "recovered" / f"{slug}_{year}.json"
     stamp = (path.stat().st_mtime, apath.stat().st_mtime if apath.is_file() else 0,
-             fpath.stat().st_mtime if fpath.is_file() else 0)
+             fpath.stat().st_mtime if fpath.is_file() else 0,
+             rpath.stat().st_mtime if rpath.is_file() else 0)
     hit = _CACHE.get(str(path))
     if hit and hit[0] == stamp:
         return hit[1]
@@ -245,6 +261,14 @@ def _load(subject: str, year: int) -> list:
         log.error(f"past_questions: could not read {path.name}: {e!r}")
         return []
     data = _fix_glued_options(data)        # 'B. x C. y D. z' glued on one line -> separate options
+    try:
+        # recovered/: questions whose text was cut off at the page bottom when the PDF was read.
+        # Applied BEFORE fixes/, so your hand-made fixes always win.
+        rec = _read_fixes(slug, year, "recovered")
+        if rec:
+            data = _apply_fixes(data, rec, slug, year)
+    except Exception as e:
+        log.error(f"past_questions: could not apply recovered questions for {slug} {year}: {e!r}")
     try:
         fixes = _read_fixes(slug, year)
         if fixes:
