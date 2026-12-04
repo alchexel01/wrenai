@@ -32,7 +32,7 @@ Endpoints:
     DELETE /chats/{email}            — delete every chat for an email
     POST /feedback                   — thumbs up/down on an AI reply
     GET  /admin/feedback             — read feedback (needs admin key)
-    POST /chat                       — proxies to OpenRouter chat completions (GPT-6 Luna)
+    POST /chat                       — proxies to OpenAI chat completions (GPT-6 Luna)
     POST /transcribe                 — proxies to Groq Whisper transcription
     POST /image                      — safe image generation (filters the prompt, proxies to Pollinations)
     GET  /model/{key}                — streams an offline model file from HF
@@ -164,7 +164,7 @@ ADMIN_KEY = os.environ.get("WREN_ADMIN_KEY", "")
 
 # Shared password between the phone app and this backend. NOT a real
 # provider key — just stops random internet traffic from riding on
-# your OpenRouter/Groq/HF credentials for free. Rotate this any time by
+# your OpenAI/Groq/HF credentials for free. Rotate this any time by
 # changing the env var on Render; the app needs the same value set on its
 # side (see WREN_APP_SECRET in AI.py).
 #
@@ -187,7 +187,7 @@ APP_SECRET = os.environ.get("WREN_APP_SECRET", "").strip()
 # found this way are merged in with GROQ_API_KEYS, de-duplicated.
 #
 # NOTE: Groq keys are now only used by /transcribe (Whisper) and the
-# /image safety check. Chat uses OpenRouter (see below).
+# /image safety check. Chat uses OpenAI (see below).
 GROQ_API_KEYS_ENV_NAME = "GROQ_API_KEYS"
 GROQ_API_KEY_NUMBERED_ENV_NAMES = [f"GROQ_API_KEY_{i}" for i in range(1, 11)]
 HF_ACCESS_TOKEN = os.environ.get("HF_ACCESS_TOKEN", "")
@@ -198,7 +198,7 @@ GROQ_TRANSCRIBE_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 class GroqKeyPool:
     """Sticky round-robin pool over any number of API keys (used for both
-    Groq and OpenRouter keys).
+    Groq and OpenAI keys).
 
     "Sticky" means we keep using the same key across requests until it
     actually fails — we don't shuffle keys on every request for no
@@ -283,27 +283,33 @@ class GroqKeyPool:
 groq_pool = GroqKeyPool(GROQ_API_KEYS_ENV_NAME, GROQ_API_KEY_NUMBERED_ENV_NAMES)
 log.info(f"[startup] Groq key pool: {len(groq_pool)} key(s) loaded")
 
-# ── OpenRouter (used by /chat) ───────────────────────────────────────────
+# ── OpenAI (used by /chat) ───────────────────────────────────────────────
 # On Render set:
-#   OPENROUTER_API_KEYS   your OpenRouter key (several keys: "key1,key2")
+#   OPENAI_API_KEY        your OpenAI key (starts with sk-proj- or sk-)
+#                         (several keys: OPENAI_API_KEYS = "key1,key2")
 # Optional:
-#   OPENROUTER_MODEL             default "openai/gpt-6-luna"
-#   OPENROUTER_REASONING_EFFORT  "minimal" / "low" / "medium" / "high"
-#                                (empty = the model's own default)
-OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_MODEL = (os.environ.get("OPENROUTER_MODEL", "openai/gpt-6-luna").strip()
-                    or "openai/gpt-6-luna")
-OPENROUTER_REASONING_EFFORT = os.environ.get("OPENROUTER_REASONING_EFFORT", "").strip().lower()
-OPENROUTER_API_KEYS_ENV_NAME = "OPENROUTER_API_KEYS"
-OPENROUTER_API_KEY_NUMBERED_ENV_NAMES = [f"OPENROUTER_API_KEY_{i}" for i in range(1, 11)]
+#   OPENAI_MODEL              default "gpt-6-luna"
+#   OPENAI_REASONING_EFFORT   "none" / "low" / "medium" / "high"  (default "low")
+#                             none = fastest + cheapest, high = best at hard maths
+#   OPENAI_REASONING_HEADROOM extra tokens allowed for hidden thinking (default 1500)
+OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna").strip() or "gpt-6-luna"
+_eff = os.environ.get("OPENAI_REASONING_EFFORT", "low").strip().lower()
+OPENAI_REASONING_EFFORT = _eff if _eff in ("none", "low", "medium", "high") else "low"
+try:
+    OPENAI_REASONING_HEADROOM = int(os.environ.get("OPENAI_REASONING_HEADROOM", "1500").strip() or 1500)
+except ValueError:
+    OPENAI_REASONING_HEADROOM = 1500
+OPENAI_API_KEYS_ENV_NAME = "OPENAI_API_KEYS"
+OPENAI_API_KEY_NUMBERED_ENV_NAMES = ["OPENAI_API_KEY"] + [f"OPENAI_API_KEY_{i}" for i in range(1, 11)]
 
-# Same sticky round-robin + cooldown pool class, just fed OpenRouter keys.
-openrouter_pool = GroqKeyPool(OPENROUTER_API_KEYS_ENV_NAME, OPENROUTER_API_KEY_NUMBERED_ENV_NAMES)
-log.info(f"[startup] OpenRouter key pool: {len(openrouter_pool)} key(s) loaded, "
-         f"model={OPENROUTER_MODEL!r}")
+# Same sticky round-robin + cooldown pool class, just fed OpenAI keys.
+openai_pool = GroqKeyPool(OPENAI_API_KEYS_ENV_NAME, OPENAI_API_KEY_NUMBERED_ENV_NAMES)
+log.info(f"[startup] OpenAI key pool: {len(openai_pool)} key(s) loaded, "
+         f"model={OPENAI_MODEL!r}, reasoning={OPENAI_REASONING_EFFORT!r}")
 
-# Shown to students when every OpenRouter key is rate limited (429), out of
-# credits, or rejected. Change the wording here any time.
+# Shown to students when every OpenAI key is rate limited (429), out of
+# credit, or rejected. Change the wording here any time.
 WREN_UNAVAILABLE_MSG = "Wren AI is temporarily unavailable at the moment, please try again later."
 
 # Registry of offline model files the app can download. Mirrors
@@ -336,7 +342,7 @@ log.info(f"[startup] WREN_APP_SECRET fingerprint: {_fingerprint(APP_SECRET)}")
 
 def _check_app_secret(x_app_secret: str, rid: str = "-"):
     """Every proxy route requires the shared app secret. Without this,
-    anyone who finds this URL could spend your OpenRouter/Groq/HF quota
+    anyone who finds this URL could spend your OpenAI/Groq/HF quota
     for free. Logged explicitly so a rotated/mismatched WREN_APP_SECRET
     shows up as a clear 401 in the logs instead of looking like a generic
     network failure on the client."""
@@ -779,14 +785,14 @@ async def chat(
     x_device_id: str = Header(default=""),
     x_usage_pool: str = Header(default="chat"),
 ):
-    """Forwards the app's chat-completion body to OpenRouter (GPT-6 Luna),
-    attaching the real OpenRouter key server-side.
+    """Forwards the app's chat-completion body to OpenAI (GPT-6 Luna),
+    attaching the real OpenAI key server-side.
 
     IMPORTANT: the app (AI.py) always sends {"stream": True} and reads
     the response with rsp.iter_lines(), parsing Server-Sent-Events
     ('data: {...}' lines ending in 'data: [DONE]') as they arrive.
     This route MUST therefore open a real streaming connection to
-    OpenRouter and forward each chunk to the client as it arrives —
+    OpenAI and forward each chunk to the client as it arrives —
     buffering the whole reply into resp.content and wrapping it as a
     single chunk produces a byte blob the client's SSE parser never
     recognizes as valid, the loop exits with no [DONE], and the app
@@ -796,31 +802,46 @@ async def chat(
     """
     rid = req.state.rid
     _check_app_secret(x_app_secret, rid)
-    if not len(openrouter_pool):
-        log.error(f"[{rid}] /chat: server has no OpenRouter API keys configured")
+    if not len(openai_pool):
+        log.error(f"[{rid}] /chat: server has no OpenAI API keys configured")
         raise HTTPException(status_code=500,
-                             detail={"error": "server missing OpenRouter API keys", "request_id": rid})
+                             detail={"error": "server missing OpenAI API keys", "request_id": rid})
 
     is_streaming_req = bool(request.get("stream"))
     app_model = request.get("model", "?")
 
-    # The app may still send an old Groq model name. Always use the model
-    # chosen on the server, so switching models never needs a new APK.
+    # The app may still send an old Groq model name and Groq-style settings.
+    # Always use the model chosen on the server, and translate the request
+    # into what OpenAI's GPT-6 models accept (they return HTTP 400 otherwise).
     upstream_body = dict(request)
-    upstream_body["model"] = OPENROUTER_MODEL
-    # The app sends Groq-style reasoning settings for some models. OpenRouter
-    # uses a different format and may reject these, so drop them. Use the
-    # OPENROUTER_REASONING_EFFORT variable on Render instead.
-    upstream_body.pop("reasoning_effort", None)
-    upstream_body.pop("reasoning_format", None)
-    if OPENROUTER_REASONING_EFFORT and "reasoning" not in upstream_body:
-        upstream_body["reasoning"] = {"effort": OPENROUTER_REASONING_EFFORT}
+    upstream_body["model"] = OPENAI_MODEL
+    for _k in ("reasoning_format", "search_settings", "compound_custom", "service_tier"):
+        upstream_body.pop(_k, None)          # Groq-only settings
+    # GPT-6 rejects max_tokens and wants max_completion_tokens instead.
+    _mt = upstream_body.pop("max_tokens", None)
+    if _mt is None:
+        _mt = upstream_body.get("max_completion_tokens")
+    upstream_body["reasoning_effort"] = OPENAI_REASONING_EFFORT
+    if OPENAI_REASONING_EFFORT != "none":
+        # While the model is reasoning, OpenAI only accepts the default
+        # temperature / top_p, so the app's values are dropped.
+        upstream_body.pop("temperature", None)
+        upstream_body.pop("top_p", None)
+    try:
+        _mt = int(_mt) if _mt is not None else None
+    except (TypeError, ValueError):
+        _mt = None
+    if _mt is not None:
+        # Hidden reasoning tokens come out of the same budget as the visible
+        # answer, so leave extra room or replies can come back empty.
+        upstream_body["max_completion_tokens"] = _mt + (
+            0 if OPENAI_REASONING_EFFORT == "none" else OPENAI_REASONING_HEADROOM)
     if is_streaming_req:
         so = dict(upstream_body.get("stream_options") or {})
         so.setdefault("include_usage", True)
         upstream_body["stream_options"] = so
-    log.info(f"[{rid}] /chat: app asked for model={app_model}, using {OPENROUTER_MODEL} "
-             f"stream={is_streaming_req}")
+    log.info(f"[{rid}] /chat: app asked for model={app_model}, using {OPENAI_MODEL} "
+             f"effort={OPENAI_REASONING_EFFORT} stream={is_streaming_req}")
 
     # ── Server-side allowance gate (real numbers, never trusts the app) ──
     user_key, _email, is_prem = await _usage_identity(x_user_email, x_auth_token, x_device_id, rid)
@@ -841,20 +862,19 @@ async def chat(
     # limited or rejected gets cooled down and we instantly move to the
     # next one — the caller never sees the individual key failures,
     # only the final success or (if every key is down) the final error.
-    attempts = len(openrouter_pool)
+    attempts = len(openai_pool)
     last_status = 502
-    last_body_text = "all OpenRouter API keys exhausted"
+    last_body_text = "all OpenAI API keys exhausted"
 
     for attempt in range(1, attempts + 1):
-        key = await openrouter_pool.current()
+        key = await openai_pool.current()
         client = httpx.AsyncClient(timeout=httpx.Timeout(30, read=90))
         try:
             upstream_req = client.build_request(
-                "POST", OPENROUTER_CHAT_URL,
+                "POST", OPENAI_CHAT_URL,
                 headers={
                     "Authorization": f"Bearer {key}",
                     "Content-Type": "application/json",
-                    "X-Title": "Wren AI",
                 },
                 json=upstream_body,
             )
@@ -863,10 +883,10 @@ async def chat(
             await client.aclose()
             log.error(f"[{rid}] /chat: key #{attempt}/{attempts} network error: {e!r}")
             last_status, last_body_text = 502, f"upstream request failed: {e}"
-            await openrouter_pool.advance()
+            await openai_pool.advance()
             continue
 
-        # 429 = rate limited, 401/403 = bad key, 402 = out of OpenRouter credits.
+        # 429 = rate limited, 401/403 = bad key, 402 = out of OpenAI credits.
         if upstream.status_code in (429, 401, 402, 403):
             body = await upstream.aread()
             await upstream.aclose()
@@ -878,7 +898,7 @@ async def chat(
                 if retry_after and retry_after.strip().isdigit():
                     cooldown = float(retry_after)
             elif upstream.status_code == 402:
-                # Out of credits: top up at openrouter.ai/credits.
+                # Out of credit: check billing at platform.openai.com.
                 cooldown = 300.0
             else:
                 cooldown = GroqKeyPool.AUTH_FAILURE_COOLDOWN_SECS
@@ -888,7 +908,7 @@ async def chat(
                 f"rotating to next key: {body_text}"
             )
             last_status, last_body_text = upstream.status_code, body_text
-            await openrouter_pool.advance(bad_key=key, cooldown_secs=cooldown)
+            await openai_pool.advance(bad_key=key, cooldown_secs=cooldown)
             continue
 
         if upstream.status_code != 200:
@@ -900,11 +920,11 @@ async def chat(
             await client.aclose()
             body_text = body.decode("utf-8", errors="replace")[:1000]
             log.error(
-                f"[{rid}] /chat: OpenRouter returned HTTP {upstream.status_code}: {body_text}"
+                f"[{rid}] /chat: OpenAI returned HTTP {upstream.status_code}: {body_text}"
             )
             raise HTTPException(
                 status_code=upstream.status_code,
-                detail={"error": body_text, "source": "openrouter", "request_id": rid},
+                detail={"error": body_text, "source": "openai", "request_id": rid},
             )
 
         # Success on this key.
@@ -954,9 +974,9 @@ async def chat(
         )
 
     # Every key in the pool failed.
-    log.error(f"[{rid}] /chat: exhausted all {attempts} OpenRouter keys — last error: {last_body_text}")
+    log.error(f"[{rid}] /chat: exhausted all {attempts} OpenAI keys — last error: {last_body_text}")
     # 402 is remapped to 429 on purpose: the app reads 402 as "daily usage
-    # limit reached", which is not what an empty OpenRouter balance means.
+    # limit reached", which is not what an empty OpenAI balance means.
     if last_status in (429, 401, 402, 403):
         # Rate limited / out of credits / bad key on every key: show a friendly
         # message instead of the raw provider error.
@@ -972,12 +992,12 @@ async def chat(
             detail={"upstream_status": last_status, "keys_tried": attempts,
                     "upstream_error": dbg,
                     "error": "wren_unavailable", "message": WREN_UNAVAILABLE_MSG,
-                    "source": "openrouter", "request_id": rid},
+                    "source": "openai", "request_id": rid},
             headers={"Retry-After": "60"},
         )
     raise HTTPException(
         status_code=last_status,
-        detail={"error": last_body_text, "source": "openrouter", "request_id": rid},
+        detail={"error": last_body_text, "source": "openai", "request_id": rid},
     )
 
 
