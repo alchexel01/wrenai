@@ -960,9 +960,18 @@ async def chat(
     if last_status in (429, 401, 402, 403):
         # Rate limited / out of credits / bad key on every key: show a friendly
         # message instead of the raw provider error.
+        # The real reason (e.g. HTTP 402 = no credits, 401 = bad key) is put in
+        # the reply body so it shows in the app's Developer Options error log.
+        # Students only see the friendly message. Underscores and "too large"
+        # are altered because the app scans the body for those exact words and
+        # would show the wrong message.
+        dbg = (last_body_text or "")[:250].replace("_", " ")
+        dbg = dbg.replace("too large", "too-large").replace("Too large", "Too-large")
         raise HTTPException(
             status_code=429,
-            detail={"error": "wren_unavailable", "message": WREN_UNAVAILABLE_MSG,
+            detail={"upstream_status": last_status, "keys_tried": attempts,
+                    "upstream_error": dbg,
+                    "error": "wren_unavailable", "message": WREN_UNAVAILABLE_MSG,
                     "source": "openrouter", "request_id": rid},
             headers={"Retry-After": "60"},
         )
