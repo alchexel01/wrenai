@@ -32,7 +32,9 @@ Endpoints:
     DELETE /chats/{email}            — delete every chat for an email
     POST /feedback                   — thumbs up/down on an AI reply
     GET  /admin/feedback             — read feedback (needs admin key)
-    POST /chat                       — proxies to OpenAI chat completions (GPT-6 Luna)
+    POST /chat                       — proxies to OpenAI chat completions (GPT-6 Luna);
+                                       body {"web_search": true} switches that one request
+                                       to OpenAI's search model so it answers from the web
     POST /transcribe                 — proxies to Groq Whisper transcription
     POST /image                      — safe image generation (filters the prompt, proxies to Pollinations)
     GET  /model/{key}                — streams an offline model file from HF
@@ -289,11 +291,17 @@ log.info(f"[startup] Groq key pool: {len(groq_pool)} key(s) loaded")
 #                         (several keys: OPENAI_API_KEYS = "key1,key2")
 # Optional:
 #   OPENAI_MODEL              default "gpt-6-luna"
+#   OPENAI_SEARCH_MODEL       default "gpt-5-search-api". Used instead of
+#                             OPENAI_MODEL for requests that carry
+#                             {"web_search": true} (the app's Web Search
+#                             switch). It always searches before answering.
 #   OPENAI_REASONING_EFFORT   "none" / "low" / "medium" / "high"  (default "low")
 #                             none = fastest + cheapest, high = best at hard maths
 #   OPENAI_REASONING_HEADROOM extra tokens allowed for hidden thinking (default 1500)
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna").strip() or "gpt-6-luna"
+OPENAI_SEARCH_MODEL = (os.environ.get("OPENAI_SEARCH_MODEL", "gpt-5-search-api").strip()
+                       or "gpt-5-search-api")
 _eff = os.environ.get("OPENAI_REASONING_EFFORT", "low").strip().lower()
 OPENAI_REASONING_EFFORT = _eff if _eff in ("none", "low", "medium", "high") else "low"
 try:
@@ -306,7 +314,8 @@ OPENAI_API_KEY_NUMBERED_ENV_NAMES = ["OPENAI_API_KEY"] + [f"OPENAI_API_KEY_{i}" 
 # Same sticky round-robin + cooldown pool class, just fed OpenAI keys.
 openai_pool = GroqKeyPool(OPENAI_API_KEYS_ENV_NAME, OPENAI_API_KEY_NUMBERED_ENV_NAMES)
 log.info(f"[startup] OpenAI key pool: {len(openai_pool)} key(s) loaded, "
-         f"model={OPENAI_MODEL!r}, reasoning={OPENAI_REASONING_EFFORT!r}")
+         f"model={OPENAI_MODEL!r}, search_model={OPENAI_SEARCH_MODEL!r}, "
+         f"reasoning={OPENAI_REASONING_EFFORT!r}")
 
 # Shown to students when every OpenAI key is rate limited (429), out of
 # credit, or rejected. Change the wording here any time.
@@ -799,6 +808,13 @@ async def chat(
     treats that as a dead backend and falls back to Offline Intelligence
     / a "No internet connection" message even though nothing was
     actually wrong with connectivity.
+
+    WEB SEARCH: when the app's Web Search switch is on it adds
+    {"web_search": true} to the body. That flag is removed here (OpenAI
+    would reject an unknown field) and the request is sent to
+    OPENAI_SEARCH_MODEL with `web_search_options` instead of the normal
+    model. The response is still a Chat Completions SSE stream, so the
+    app and the usage meter work unchanged.
     """
     rid = req.state.rid
     _check_app_secret(x_app_secret, rid)
@@ -806,6 +822,10 @@ async def chat(
         log.error(f"[{rid}] /chat: server has no OpenAI API keys configured")
         raise HTTPException(status_code=500,
                              detail={"error": "server missing OpenAI API keys", "request_id": rid})
+
+    # Must come off BEFORE the body is copied below: it is an app-side flag,
+    # not an OpenAI parameter.
+    want_search = bool(request.pop("web_search", False))
 
     is_streaming_req = bool(request.get("stream"))
     app_model = request.get("model", "?")
@@ -836,12 +856,26 @@ async def chat(
         # answer, so leave extra room or replies can come back empty.
         upstream_body["max_completion_tokens"] = _mt + (
             0 if OPENAI_REASONING_EFFORT == "none" else OPENAI_REASONING_HEADROOM)
+
+    if want_search:
+        # Search model: it always searches before answering, and it takes
+        # neither reasoning nor sampling settings. `search_context_size`
+        # ("low" / "medium" / "high") trades answer detail for cost.
+        upstream_body["model"] = OPENAI_SEARCH_MODEL
+        upstream_body["web_search_options"] = {"search_context_size": "low"}
+        for _k in ("reasoning_effort", "temperature", "top_p"):
+            upstream_body.pop(_k, None)
+        if _mt is not None:
+            # No hidden reasoning here, so no headroom is needed.
+            upstream_body["max_completion_tokens"] = _mt
+
     if is_streaming_req:
         so = dict(upstream_body.get("stream_options") or {})
         so.setdefault("include_usage", True)
         upstream_body["stream_options"] = so
-    log.info(f"[{rid}] /chat: app asked for model={app_model}, using {OPENAI_MODEL} "
-             f"effort={OPENAI_REASONING_EFFORT} stream={is_streaming_req}")
+    log.info(f"[{rid}] /chat: app asked for model={app_model}, using {upstream_body['model']} "
+             f"effort={upstream_body.get('reasoning_effort', '-')} "
+             f"search={want_search} stream={is_streaming_req}")
 
     # ── Server-side allowance gate (real numbers, never trusts the app) ──
     user_key, _email, is_prem = await _usage_identity(x_user_email, x_auth_token, x_device_id, rid)
