@@ -54,6 +54,7 @@ See README.md for deployment and how AI.py should call this.
 
 import os
 import sys
+import json
 import time
 import uuid
 import asyncio
@@ -302,6 +303,32 @@ OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna").strip() or "gpt-6-luna"
 OPENAI_SEARCH_MODEL = (os.environ.get("OPENAI_SEARCH_MODEL", "gpt-5-search-api").strip()
                        or "gpt-5-search-api")
+
+# How web search runs. "responses" (default) uses OpenAI's Responses API with
+# the hosted web_search tool: it honours search_context_size / max_tool_calls
+# and gets only the last few messages, so it costs far fewer tokens. "chat" is
+# the old path (Chat Completions + OPENAI_SEARCH_MODEL), kept as a fallback.
+#   OPENAI_SEARCH_API          "responses" or "chat"           (default responses)
+#   OPENAI_SEARCH_RESP_MODEL   model for the Responses path    (default = OPENAI_MODEL)
+#   OPENAI_SEARCH_CONTEXT      "low" / "medium" / "high"       (default low)
+#   OPENAI_SEARCH_REASONING    "none" / "low" / "medium" / "high" (default low)
+#   OPENAI_SEARCH_MAX_CALLS    max web searches per message    (default 2)
+#   OPENAI_SEARCH_MAX_OUT      max visible reply tokens        (default 900)
+OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
+OPENAI_SEARCH_API = os.environ.get("OPENAI_SEARCH_API", "responses").strip().lower()
+OPENAI_SEARCH_RESP_MODEL = os.environ.get("OPENAI_SEARCH_RESP_MODEL", "").strip() or OPENAI_MODEL
+_sc = os.environ.get("OPENAI_SEARCH_CONTEXT", "low").strip().lower()
+OPENAI_SEARCH_CONTEXT = _sc if _sc in ("low", "medium", "high") else "low"
+_sr = os.environ.get("OPENAI_SEARCH_REASONING", "low").strip().lower()
+OPENAI_SEARCH_REASONING = _sr if _sr in ("none", "low", "medium", "high") else "low"
+try:
+    OPENAI_SEARCH_MAX_CALLS = max(1, int(os.environ.get("OPENAI_SEARCH_MAX_CALLS", "2").strip() or 2))
+except ValueError:
+    OPENAI_SEARCH_MAX_CALLS = 2
+try:
+    OPENAI_SEARCH_MAX_OUT = max(200, int(os.environ.get("OPENAI_SEARCH_MAX_OUT", "900").strip() or 900))
+except ValueError:
+    OPENAI_SEARCH_MAX_OUT = 900
 _eff = os.environ.get("OPENAI_REASONING_EFFORT", "low").strip().lower()
 OPENAI_REASONING_EFFORT = _eff if _eff in ("none", "low", "medium", "high") else "low"
 try:
@@ -314,7 +341,8 @@ OPENAI_API_KEY_NUMBERED_ENV_NAMES = ["OPENAI_API_KEY"] + [f"OPENAI_API_KEY_{i}" 
 # Same sticky round-robin + cooldown pool class, just fed OpenAI keys.
 openai_pool = GroqKeyPool(OPENAI_API_KEYS_ENV_NAME, OPENAI_API_KEY_NUMBERED_ENV_NAMES)
 log.info(f"[startup] OpenAI key pool: {len(openai_pool)} key(s) loaded, "
-         f"model={OPENAI_MODEL!r}, search_model={OPENAI_SEARCH_MODEL!r}, "
+         f"model={OPENAI_MODEL!r}, search_api={OPENAI_SEARCH_API!r}, "
+         f"search_model={(OPENAI_SEARCH_RESP_MODEL if OPENAI_SEARCH_API == 'responses' else OPENAI_SEARCH_MODEL)!r}, "
          f"reasoning={OPENAI_REASONING_EFFORT!r}")
 
 # Shown to students when every OpenAI key is rate limited (429), out of
@@ -784,6 +812,218 @@ async def usage_me(
 
 
 
+# ── Web search via the Responses API ─────────────────────────────────────
+# The app speaks Chat Completions SSE, so the search answer is fetched in one
+# call and re-emitted as the same kind of SSE stream (text chunks, then a
+# finish chunk carrying the real token usage, then [DONE]).
+def _msg_text(m: dict) -> str:
+    c = m.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(p.get("text", "") for p in c
+                        if isinstance(p, dict) and p.get("type") == "text")
+    return ""
+
+
+def _build_search_input(messages: list):
+    """-> (instructions, convo). Only the system prompt and the last few
+    messages are sent: a web question rarely needs the whole chat, and every
+    extra message is paid for as input tokens."""
+    system = ""
+    convo = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        txt = _msg_text(m).strip()
+        if not txt:
+            continue
+        role = m.get("role")
+        if role == "system":
+            system = txt
+        elif role in ("user", "assistant"):
+            convo.append({"role": role, "content": txt})
+    convo = convo[-3:]
+    while convo and convo[0]["role"] != "user":
+        convo.pop(0)
+    for m in convo:
+        cap = 2000 if m["role"] == "user" else 1200
+        if len(m["content"]) > cap:
+            m["content"] = m["content"][:cap] + "…"
+    instructions = (system[:1500] or
+                    "You are Wren AI, a helpful study assistant. Answer using the web "
+                    "results. Be accurate and concise, and link your sources.")
+    return instructions, convo
+
+
+def _parse_search_output(data: dict):
+    """-> (text_with_sources, usage_dict, number_of_searches)."""
+    parts, cites, n_search = [], [], 0
+    for item in data.get("output") or []:
+        kind = item.get("type")
+        if kind == "web_search_call":
+            n_search += 1
+        elif kind == "message":
+            for part in item.get("content") or []:
+                if part.get("type") != "output_text":
+                    continue
+                parts.append(part.get("text") or "")
+                for a in part.get("annotations") or []:
+                    if a.get("type") == "url_citation" and a.get("url"):
+                        cites.append((a.get("title") or a["url"], a["url"]))
+    text = "".join(parts).strip()
+    seen, sources = set(), []
+    for title, url in cites:
+        if url not in seen:
+            seen.add(url)
+            sources.append((title, url))
+    if text and sources:
+        lines = []
+        for title, url in sources[:5]:
+            clean = title.replace("[", "(").replace("]", ")").replace("\n", " ")[:80]
+            lines.append(f"- [{clean}]({url})")
+        text += "\n\n**Sources**\n" + "\n".join(lines)
+    return text, (data.get("usage") or {}), n_search
+
+
+def _sse(obj: dict) -> bytes:
+    return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+
+def _search_sse_chunks(text: str, usage_obj: dict, model: str, rid: str):
+    base = {"id": f"chatcmpl-{rid}", "object": "chat.completion.chunk",
+            "created": int(time.time()), "model": model}
+    yield _sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""},
+                                     "finish_reason": None}]})
+    step = 48
+    for i in range(0, len(text), step):
+        yield _sse({**base, "choices": [{"index": 0, "delta": {"content": text[i:i + step]},
+                                         "finish_reason": None}]})
+    pt = int(usage_obj.get("input_tokens") or 0)
+    ct = int(usage_obj.get("output_tokens") or 0)
+    tt = int(usage_obj.get("total_tokens") or (pt + ct))
+    # usage rides on the finish chunk (it always has a choices entry, which
+    # the app's stream parser expects)
+    yield _sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}})
+    yield b"data: [DONE]\n\n"
+
+
+async def _search_via_responses(messages: list, max_tokens, request: dict,
+                                user_key: str, pool_req: str, is_prem: bool,
+                                snap: dict, rid: str):
+    instructions, convo = _build_search_input(messages)
+    if not convo:
+        raise HTTPException(status_code=400,
+                            detail={"error": "empty search request", "request_id": rid})
+    max_out = OPENAI_SEARCH_MAX_OUT
+    if max_tokens:
+        max_out = min(int(max_tokens), OPENAI_SEARCH_MAX_OUT)
+    body = {
+        "model": OPENAI_SEARCH_RESP_MODEL,
+        "instructions": instructions,
+        "input": convo,
+        "tools": [{"type": "web_search", "search_context_size": OPENAI_SEARCH_CONTEXT}],
+        "max_tool_calls": OPENAI_SEARCH_MAX_CALLS,
+        "reasoning": {"effort": OPENAI_SEARCH_REASONING},
+        # hidden reasoning shares this budget with the visible answer
+        "max_output_tokens": max_out + (0 if OPENAI_SEARCH_REASONING == "none"
+                                        else OPENAI_REASONING_HEADROOM),
+        "store": False,
+    }
+    log.info(f"[{rid}] /chat: web search via Responses API model={OPENAI_SEARCH_RESP_MODEL} "
+             f"context={OPENAI_SEARCH_CONTEXT} max_calls={OPENAI_SEARCH_MAX_CALLS} "
+             f"msgs_sent={len(convo)} instr_chars={len(instructions)}")
+
+    attempts = len(openai_pool)
+    last_status = 502
+    last_body_text = "all OpenAI API keys exhausted"
+    data = None
+    for attempt in range(1, attempts + 1):
+        key = await openai_pool.current()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=120)) as client:
+                resp = await client.post(
+                    OPENAI_RESPONSES_URL,
+                    headers={"Authorization": f"Bearer {key}",
+                             "Content-Type": "application/json"},
+                    json=body)
+        except httpx.RequestError as e:
+            log.error(f"[{rid}] /chat(search): key #{attempt}/{attempts} network error: {e!r}")
+            last_status, last_body_text = 502, f"upstream request failed: {e}"
+            await openai_pool.advance()
+            continue
+
+        if resp.status_code in (429, 401, 402, 403):
+            body_text = resp.text[:1000]
+            cooldown = GroqKeyPool.DEFAULT_COOLDOWN_SECS
+            if resp.status_code == 429:
+                ra = resp.headers.get("retry-after")
+                if ra and ra.strip().isdigit():
+                    cooldown = float(ra)
+            elif resp.status_code == 402:
+                cooldown = 300.0
+            else:
+                cooldown = GroqKeyPool.AUTH_FAILURE_COOLDOWN_SECS
+            log.warning(f"[{rid}] /chat(search): key #{attempt}/{attempts} hit HTTP "
+                        f"{resp.status_code} — cooling {cooldown:.0f}s: {body_text}")
+            last_status, last_body_text = resp.status_code, body_text
+            await openai_pool.advance(bad_key=key, cooldown_secs=cooldown)
+            continue
+
+        if resp.status_code != 200:
+            body_text = resp.text[:1000]
+            log.error(f"[{rid}] /chat(search): OpenAI returned HTTP {resp.status_code}: {body_text}")
+            raise HTTPException(
+                status_code=resp.status_code,
+                detail={"error": body_text, "source": "openai-responses", "request_id": rid})
+        data = resp.json()
+        break
+
+    if data is None:
+        log.error(f"[{rid}] /chat(search): exhausted all {attempts} OpenAI keys — {last_body_text}")
+        if last_status in (429, 401, 402, 403):
+            dbg = (last_body_text or "")[:250].replace("_", " ")
+            raise HTTPException(
+                status_code=429,
+                detail={"upstream_status": last_status, "keys_tried": attempts,
+                        "upstream_error": dbg, "error": "wren_unavailable",
+                        "message": WREN_UNAVAILABLE_MSG, "source": "openai",
+                        "request_id": rid},
+                headers={"Retry-After": "60"})
+        raise HTTPException(
+            status_code=last_status,
+            detail={"error": last_body_text, "source": "openai", "request_id": rid})
+
+    text, usage_obj, n_search = _parse_search_output(data)
+    # This line is the answer to "where did my tokens go?": real input/output
+    # token counts for the whole search request, and how many searches ran.
+    log.info(f"[{rid}] /chat(search): usage={usage_obj} searches={n_search} "
+             f"status={data.get('status')} reply_chars={len(text)}")
+    if not text:
+        log.warning(f"[{rid}] /chat(search): empty reply, status={data.get('status')} "
+                    f"incomplete={data.get('incomplete_details')} error={data.get('error')}")
+        text = "Sorry, I couldn't finish that search. Please try again."
+
+    tap = usage.UsageTap(request)
+
+    async def _stream():
+        chunk_count = 0
+        try:
+            for chunk in _search_sse_chunks(text, usage_obj, OPENAI_SEARCH_RESP_MODEL, rid):
+                chunk_count += 1
+                tap.feed(chunk)
+                yield chunk
+        finally:
+            if chunk_count:
+                asyncio.create_task(
+                    usage.charge(user_key, pool_req, is_prem, tap.total()))
+
+    return StreamingResponse(
+        _stream(), status_code=200, media_type="text/event-stream",
+        headers={"X-Request-ID": rid, **_usage_headers(snap)})
+
+
 @app.post("/chat")
 async def chat(
     request: dict,
@@ -857,7 +1097,7 @@ async def chat(
         upstream_body["max_completion_tokens"] = _mt + (
             0 if OPENAI_REASONING_EFFORT == "none" else OPENAI_REASONING_HEADROOM)
 
-    if want_search:
+    if want_search and OPENAI_SEARCH_API != "responses":
         # Search model: it always searches before answering, and it takes
         # neither reasoning nor sampling settings. `search_context_size`
         # ("low" / "medium" / "high") trades answer detail for cost.
@@ -890,6 +1130,12 @@ async def chat(
                     "reset_in": snap["reset_in"], "request_id": rid},
             headers=_usage_headers(snap),
         )
+
+    # Web search: Responses API path (see _search_via_responses).
+    if want_search and OPENAI_SEARCH_API == "responses":
+        return await _search_via_responses(
+            request.get("messages") or [], _mt, request,
+            user_key, pool_req, is_prem, snap, rid)
 
 
     # Try every key in the pool before giving up. A key that's rate
