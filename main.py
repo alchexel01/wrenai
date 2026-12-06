@@ -33,8 +33,11 @@ Endpoints:
     POST /feedback                   — thumbs up/down on an AI reply
     GET  /admin/feedback             — read feedback (needs admin key)
     POST /chat                       — proxies to OpenAI chat completions (GPT-6 Luna);
-                                       body {"web_search": true} switches that one request
-                                       to OpenAI's search model so it answers from the web
+                                       body {"web_search": true} makes that one request
+                                       answer from the web: with Serper key(s) set, the
+                                       top Google results (web_search.py) are added as
+                                       context for the normal model; without it, OpenAI's
+                                       hosted web search is used instead
     POST /transcribe                 — proxies to Groq Whisper transcription
     POST /image                      — safe image generation (filters the prompt, proxies to Pollinations)
     GET  /model/{key}                — streams an offline model file from HF
@@ -79,6 +82,7 @@ import news
 import past_questions
 import usage
 import feedback
+import web_search
 
 app = FastAPI(title="Wren Syllabus Backend", version="1.0")
 
@@ -304,7 +308,9 @@ OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6-luna").strip() or "gpt-6-lu
 OPENAI_SEARCH_MODEL = (os.environ.get("OPENAI_SEARCH_MODEL", "gpt-5-search-api").strip()
                        or "gpt-5-search-api")
 
-# How web search runs. "responses" (default) uses OpenAI's Responses API with
+# How web search runs. If SERPER_API_KEY (or SERPER_API_KEYS) is set on Render, web_search.py
+# (Serper) is used and everything below is ignored. Otherwise: "responses"
+# (default) uses OpenAI's Responses API with
 # the hosted web_search tool: it honours search_context_size / max_tool_calls
 # and gets only the last few messages, so it costs far fewer tokens. "chat" is
 # the old path (Chat Completions + OPENAI_SEARCH_MODEL), kept as a fallback.
@@ -813,6 +819,7 @@ async def usage_me(
 
 
 # ── Web search via the Responses API ─────────────────────────────────────
+# (Only used when no Serper key is set. With Serper, see web_search.py.)
 # The app speaks Chat Completions SSE, so the search answer is fetched in one
 # call and re-emitted as the same kind of SSE stream (text chunks, then a
 # finish chunk carrying the real token usage, then [DONE]).
@@ -1051,10 +1058,12 @@ async def chat(
 
     WEB SEARCH: when the app's Web Search switch is on it adds
     {"web_search": true} to the body. That flag is removed here (OpenAI
-    would reject an unknown field) and the request is sent to
-    OPENAI_SEARCH_MODEL with `web_search_options` instead of the normal
-    model. The response is still a Chat Completions SSE stream, so the
-    app and the usage meter work unchanged.
+    would reject an unknown field). With a Serper key set, the top Google
+    results from Serper (web_search.py) are added to the conversation as a
+    system message and the NORMAL model answers through the normal streaming
+    path below. Without it, the request goes to OpenAI's hosted web search
+    instead. Either way the response is still a Chat Completions SSE stream,
+    so the app and the usage meter work unchanged.
     """
     rid = req.state.rid
     _check_app_secret(x_app_secret, rid)
@@ -1097,7 +1106,7 @@ async def chat(
         upstream_body["max_completion_tokens"] = _mt + (
             0 if OPENAI_REASONING_EFFORT == "none" else OPENAI_REASONING_HEADROOM)
 
-    if want_search and OPENAI_SEARCH_API != "responses":
+    if want_search and not web_search.enabled() and OPENAI_SEARCH_API != "responses":
         # Search model: it always searches before answering, and it takes
         # neither reasoning nor sampling settings. `search_context_size`
         # ("low" / "medium" / "high") trades answer detail for cost.
@@ -1131,8 +1140,20 @@ async def chat(
             headers=_usage_headers(snap),
         )
 
+    # Web search via Serper (see web_search.py): fetch a few Google results
+    # and give them to the normal chat model as context. If Serper is down or
+    # out of credits the question is answered normally, WITHOUT web results
+    # (it never falls back to the expensive OpenAI search path by itself).
+    serper_on = want_search and web_search.enabled()
+    if serper_on:
+        _found = await web_search.search(
+            web_search.build_query(request.get("messages") or []), rid)
+        upstream_body["messages"] = web_search.inject(
+            upstream_body.get("messages") or [], _found)
+
     # Web search: Responses API path (see _search_via_responses).
-    if want_search and OPENAI_SEARCH_API == "responses":
+    # Only used when Serper is not configured.
+    if want_search and not serper_on and OPENAI_SEARCH_API == "responses":
         return await _search_via_responses(
             request.get("messages") or [], _mt, request,
             user_key, pool_req, is_prem, snap, rid)
