@@ -32,6 +32,7 @@ Endpoints:
     DELETE /chats/{email}            — delete every chat for an email
     POST /feedback                   — thumbs up/down on an AI reply
     GET  /admin/feedback             — read feedback (needs admin key)
+    GET  /models                     — the AI models the app lists (names, free/pro) from models.json
     POST /chat                       — proxies to OpenAI chat completions (GPT-6 Luna);
                                        body {"web_search": true} makes that one request
                                        answer from the web: with Serper key(s) set, the
@@ -83,6 +84,7 @@ import past_questions
 import usage
 import feedback
 import web_search
+import models_registry
 
 app = FastAPI(title="Wren Syllabus Backend", version="1.0")
 
@@ -817,6 +819,16 @@ async def usage_me(
     return {**usage.public(snap), "is_premium": is_prem}
 
 
+@app.get("/models")
+def models_list(req: Request, x_app_secret: str = Header(default="")):
+    """The AI models the app shows in Settings > AI Model: names, descriptions
+    and which are free. Edited in models.json (see models_registry.py). The
+    real provider model each one runs on never leaves the server."""
+    rid = req.state.rid
+    _check_app_secret(x_app_secret, rid)
+    return models_registry.public_list()
+
+
 
 # ── Web search via the Responses API ─────────────────────────────────────
 # (Only used when no Serper key is set. With Serper, see web_search.py.)
@@ -1139,6 +1151,16 @@ async def chat(
                     "reset_in": snap["reset_in"], "request_id": rid},
             headers=_usage_headers(snap),
         )
+
+    # Which real model this request runs on. The app sends a model ID (e.g.
+    # "sonora_lite"); models_registry maps it to the model named in models.json
+    # ("default" = OPENAI_MODEL) and holds free users to the free ones, so a
+    # modified app can't unlock a paid model. Skipped for the old "search
+    # model" shortcut further up, which picked its own model.
+    if not (want_search and not web_search.enabled() and OPENAI_SEARCH_API != "responses"):
+        _model_id, _provider_model = models_registry.resolve(app_model, is_prem, OPENAI_MODEL)
+        upstream_body["model"] = _provider_model
+        log.info(f"[{rid}] /chat: model id={_model_id!r} -> {_provider_model}")
 
     # Web search via Serper (see web_search.py): fetch a few Google results
     # and give them to the normal chat model as context. If Serper is down or
