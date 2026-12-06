@@ -41,6 +41,8 @@ Endpoints:
                                        hosted web search is used instead
     POST /transcribe                 — proxies to Groq Whisper transcription
     POST /image                      — safe image generation (filters the prompt, proxies to Pollinations)
+    POST /image-search               — "show me a picture of X": finds a real picture on the
+                                       web (Google Images via Serper), see image_search.py
     GET  /model/{key}                — streams an offline model file from HF
     GET  /scholarships               — scholarships from the repo's scholarships/ folder
     GET  /scholarships/{id}          — one scholarship
@@ -85,6 +87,7 @@ import usage
 import feedback
 import web_search
 import models_registry
+import image_search
 
 app = FastAPI(title="Wren Syllabus Backend", version="1.0")
 
@@ -1887,3 +1890,12 @@ def clear_flagged_past_question(qid: str, x_admin_key: str = Header(default=""))
     if not ADMIN_KEY or x_admin_key != ADMIN_KEY:
         raise HTTPException(status_code=401, detail="invalid or missing admin key")
     return past_questions.clear_flags(qid)
+
+
+# ── Picture search ("show me a picture of ...") ──────────────────────────
+# Adds POST /image-search (see image_search.py). Registered at the very END
+# of the file on purpose: it needs _check_app_secret, _usage_identity and
+# _image_prompt_blocked, and the last one is defined down in the /image
+# section above. Calling this near the imports would raise a NameError at
+# startup.
+image_search.register(app, _check_app_secret, _usage_identity, _image_prompt_blocked)
