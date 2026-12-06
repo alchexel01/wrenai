@@ -1,0 +1,26 @@
+{
+  "default": "sonora_lite",
+  "models": [
+    {
+      "id": "sonora_lite",
+      "name": "Sonora 1.0 lite",
+      "description": "Fast and light",
+      "free": true,
+      "model": "default"
+    },
+    {
+      "id": "sonora_flash",
+      "name": "Sonora 1.0 flash",
+      "description": "Fast and balanced",
+      "free": false,
+      "model": "default"
+    },
+    {
+      "id": "sonora_pro",
+      "name": "Sonora 1.1 pro",
+      "description": "Most capable",
+      "free": false,
+      "model": "default"
+    }
+  ]
+}
