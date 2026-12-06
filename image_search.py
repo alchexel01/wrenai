@@ -18,10 +18,11 @@ POST /image-search  {"query": "the human brain"}
   2. rate-limits per user,
   3. asks Serper (google.serper.dev/images) for Google Image results, using
      the SAME key pool as web_search.py (SERPER_API_KEY / SERPER_API_KEYS),
-  4. keeps only results hosted on educational sites (Wikipedia/Wikimedia,
-     Britannica, Khan Academy, OpenStax, .edu / .ac.* / .gov ...), drops any
-     whose title / URL looks adult, then downloads the best one that really
-     is a picture: public hosts only,
+  4. keeps only results whose page is on a short, hand-picked list of study
+     sites (Khan Academy, OpenStax, LibreTexts, CK-12, NASA ...). Open-upload
+     sites (Wikimedia Commons, Wikipedia) and broad .edu / .gov rules are NOT
+     used. Drops any result whose title / URL looks adult, then downloads the
+     best one that really is a picture: public hosts only,
      size-capped, content sniffed (not just trusting the Content-Type),
      falling back to Google's own thumbnail if the original site blocks us,
   5. shrinks it (max 1024 px, JPEG) so chats stay small, and
@@ -49,7 +50,8 @@ Educational lock-down variables
                               (falls back to a plain search if that finds nothing)
   IMGSEARCH_MAX_WORDS         longest allowed query, default 8 words
   IMGSEARCH_EXTRA_TERMS       comma-separated extra educational words to allow
-  IMGSEARCH_EXTRA_DOMAINS     comma-separated extra educational domains to allow
+  IMGSEARCH_EXTRA_DOMAINS     comma-separated extra domains to allow (vet them first:
+                              no user uploads, no image-sharing sites)
 Pillow is used for shrinking when it is installed (add `Pillow` to
 requirements.txt). Without it only pictures up to ~1.5 MB are returned, as-is.
 """
@@ -137,6 +139,7 @@ def _norm(text: str) -> str:
 _STRICT = re.compile(
     r"\b(?:bikini(?!\s+atoll)\w*|swimsuit\w*|swimwear|lingerie|underwear|panties|"
     r"cleavage|sexy|sexting|seductive|busty|booty|twerk\w*|strip\s*club|"
+    r"bras?(?![\s-]*ket)|brassieres?|fishnets?|garters?|thigh[\s-]*highs?|"
     r"prostitut\w*|playboy|milf|dildo\w*|vibrator\w*|blowjob|handjob|bondage|"
     r"incest\w*|pedo\w*|nudes?|nudity|naked|topless|nsfw|porn\w*|xxx|hentai|rule34|"
     r"onlyfans|fap\w*|"
@@ -265,25 +268,25 @@ def _is_educational(query: str) -> bool:
 
 
 # 4) Results must come from educational sites.
+# Hand-picked publishers of curated study material. NOT included on purpose:
+# Wikimedia Commons / Wikipedia (anyone can upload), Britannica (art-history
+# nudes), oercommons / geogebra (user content), and any .edu / .ac / .gov
+# wildcard (student and staff pages, galleries).
 _EDU_HOSTS = (
-    "wikipedia.org", "wikimedia.org", "wikibooks.org", "wikiversity.org",
-    "britannica.com", "khanacademy.org", "ck12.org", "openstax.org", "libretexts.org",
-    "oercommons.org", "geogebra.org", "mathsisfun.com", "physicsclassroom.com",
-    "biologyonline.com", "geeksforgeeks.org", "byjus.com", "vedantu.com", "toppr.com",
-    "teachoo.com", "embibe.com", "who.int", "un.org", "unesco.org", "rcsb.org",
-    "ptable.com", "myschool.ng", "classnotes.ng", "nigerianscholars.com",
+    "khanacademy.org", "openstax.org", "libretexts.org", "ck12.org",
+    "mathsisfun.com", "physicsclassroom.com", "biologyonline.com",
+    "geeksforgeeks.org", "byjus.com", "vedantu.com", "toppr.com", "teachoo.com",
+    "embibe.com", "nasa.gov", "noaa.gov", "usgs.gov", "ptable.com", "rcsb.org",
+    "myschool.ng", "classnotes.ng", "nigerianscholars.com",
 ) + tuple(EXTRA_DOMAINS)
-_EDU_TLD = re.compile(r"\.(?:edu|ac|gov|sch)(?:\.[a-z]{2})?$")
-_BIAS_SITES = ("wikipedia.org", "wikimedia.org", "britannica.com", "khanacademy.org",
-               "openstax.org", "libretexts.org", "nih.gov", "nasa.gov", "edu")
+# Sites named in the "ask Google for these first" query (kept short).
+_BIAS_SITES = _EDU_HOSTS[:12]
 
 
 def _edu_host(host: str) -> bool:
     h = (host or "").lower().strip(".")
     if not h:
         return False
-    if _EDU_TLD.search(h):
-        return True
     return any(h == d or h.endswith("." + d) for d in _EDU_HOSTS)
 
 
