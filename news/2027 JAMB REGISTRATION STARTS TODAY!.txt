@@ -4,7 +4,7 @@ HOW TO BEGIN PRE-REGISTRATION
 
 2. Select your candidate category (UTME or DE).
 
-3. Enter your 11-digit NIN and 10-digit JAMB profile code.
+3. Enter your 11-digit NIN and 10-digit JAMB profile code. To generate your JAMB Profile Code, send an SMS with the word NIN, a single space, and your 11-digit National Identification Number to 55019 or 66019 (for example: NIN 12345678901).
 
 4. Agree to the terms and conditions and proceed to register.
 
