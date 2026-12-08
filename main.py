@@ -87,6 +87,7 @@ import usage
 import feedback
 import web_search
 import models_registry
+import search_limits
 import image_search
 
 app = FastAPI(title="Wren Syllabus Backend", version="1.0")
@@ -100,6 +101,7 @@ async def _startup():
     await auth.init_db()
     await auth_email.init_tables()
     await usage.init_db()
+    await search_limits.init_db()
 
 
 @app.on_event("shutdown")
@@ -108,6 +110,7 @@ async def _shutdown():
     await chat_history.close_db()
     await auth.close_db()
     await usage.close_db()
+    await search_limits.close_db()
 
 # ── Error / crash logging ────────────────────────────────────────────────
 # Every request gets a short request_id. It's included in:
@@ -822,6 +825,14 @@ async def usage_me(
     return {**usage.public(snap), "is_premium": is_prem}
 
 
+@app.get("/config")
+def app_config(req: Request, x_app_secret: str = Header(default="")):
+    """Limits the app displays. Set them in Render > Environment."""
+    _check_app_secret(x_app_secret, req.state.rid)
+    return {"free_search_per_day": search_limits.FREE_PER_DAY,
+            "premium_search_per_day": search_limits.PREMIUM_PER_DAY}
+
+
 @app.get("/models")
 def models_list(req: Request, x_app_secret: str = Header(default="")):
     """The AI models the app shows in Settings > AI Model: names, descriptions
@@ -1090,6 +1101,19 @@ async def chat(
     # Must come off BEFORE the body is copied below: it is an app-side flag,
     # not an OpenAI parameter.
     want_search = bool(request.pop("web_search", False))
+    if want_search:
+        # Daily search limit (see search_limits.py). Over it, the message is
+        # still answered, just without searching.
+        _key, _, _prem = await _usage_identity(x_user_email, x_auth_token, x_device_id, rid)
+        if not await search_limits.take(_key, _prem):
+            want_search = False
+            log.info(f"[{rid}] /chat: daily web search limit reached (premium={_prem})")
+            request["messages"] = [{
+                "role": "system",
+                "content": ("The user has reached today's web search limit, so no "
+                            "search was run. Say so briefly, then answer from what "
+                            "you know, noting it may be out of date."),
+            }] + list(request.get("messages") or [])
 
     is_streaming_req = bool(request.get("stream"))
     app_model = request.get("model", "?")
