@@ -807,6 +807,89 @@ def _usage_headers(snap: dict) -> dict:
     }
 
 
+# ── Hidden daily ceilings for PREMIUM users (anti-abuse) ─────────────────
+# Premium looks "unlimited" in the app, but each feature has a hard daily
+# ceiling so one account can't drain your OpenAI / Serper / Pollinations
+# credits. Free users are NOT affected (they have their own limits above).
+# When a premium user hits one, the request fails with a generic error:
+# PREMIUM_CAP_MSG. Tune any number in Render > Environment (0 = no ceiling).
+#   PREMIUM_CAP_CHAT_PER_DAY        every /chat message (web-search ones included)
+#   PREMIUM_CAP_SEARCH_PER_DAY      chats that use web search
+#   PREMIUM_CAP_IMAGE_IN_PER_DAY    photos sent to the AI (gallery uploads + camera photos)
+#   PREMIUM_CAP_IMAGE_GEN_PER_DAY   images generated via /image
+# Counted per signed-in email per UTC day, in memory (resets on a restart).
+PREMIUM_CAP_MSG = "We encountered an error on our end, please try again later."
+
+
+def _cap_env(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.environ.get(name, "").strip() or default))
+    except ValueError:
+        return default
+
+
+PREMIUM_CAPS = {
+    "chat":      _cap_env("PREMIUM_CAP_CHAT_PER_DAY", 300),
+    "search":    _cap_env("PREMIUM_CAP_SEARCH_PER_DAY", 100),
+    "image_in":  _cap_env("PREMIUM_CAP_IMAGE_IN_PER_DAY", 60),
+    "image_gen": _cap_env("PREMIUM_CAP_IMAGE_GEN_PER_DAY", 40),
+}
+_PREMIUM_COUNTS: dict = {}          # (user_key, kind) -> [utc_day, count]
+
+
+def _premium_cap_peek(user_key: str, kind: str) -> int:
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    rec = _PREMIUM_COUNTS.get((user_key, kind))
+    return rec[1] if rec and rec[0] == day else 0
+
+
+def _premium_cap_take(user_key: str, kind: str, n: int = 1) -> bool:
+    """True = allowed (and counted). False = over today's ceiling, nothing
+    counted. No await inside, so concurrent requests can't slip past it."""
+    cap = PREMIUM_CAPS.get(kind, 0)
+    if cap <= 0 or n <= 0:
+        return True
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    rec = _PREMIUM_COUNTS.get((user_key, kind))
+    if not rec or rec[0] != day:
+        rec = [day, 0]
+        _PREMIUM_COUNTS[(user_key, kind)] = rec
+        if len(_PREMIUM_COUNTS) > 20000:          # keep memory bounded
+            for k in [k for k, v in _PREMIUM_COUNTS.items() if v[0] != day]:
+                _PREMIUM_COUNTS.pop(k, None)
+    if rec[1] + n > cap:
+        return False
+    rec[1] += n
+    return True
+
+
+def _premium_cap_refund(user_key: str, kind: str, n: int = 1):
+    rec = _PREMIUM_COUNTS.get((user_key, kind))
+    if rec:
+        rec[1] = max(0, rec[1] - n)
+
+
+def _count_images_in_messages(messages) -> int:
+    """How many image parts the app attached to this chat request."""
+    n = 0
+    for m in (messages or []):
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list):
+            n += sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
+    return n
+
+
+def _premium_cap_error(rid: str, kind: str, user_key: str) -> HTTPException:
+    log.warning(f"[{rid}] premium ceiling hit: {user_key} kind={kind} "
+                f"(cap {PREMIUM_CAPS.get(kind)}/day)")
+    # 402 + pool "chat_premium" is the path the app already treats as a hidden
+    # premium cap: no upgrade prompt, no "tokens used up" text.
+    return HTTPException(
+        status_code=402,
+        detail={"error": "usage_limit_reached", "pool": "chat_premium",
+                "message": PREMIUM_CAP_MSG, "request_id": rid})
+
+
 @app.get("/usage/me")
 async def usage_me(
     req: Request,
@@ -1105,6 +1188,8 @@ async def chat(
         # Daily search limit (see search_limits.py). Over it, the message is
         # still answered, just without searching.
         _key, _, _prem = await _usage_identity(x_user_email, x_auth_token, x_device_id, rid)
+        if _prem and not _premium_cap_take(_key, "search"):
+            raise _premium_cap_error(rid, "search", _key)
         if not await search_limits.take(_key, _prem):
             want_search = False
             log.info(f"[{rid}] /chat: daily web search limit reached (premium={_prem})")
@@ -1168,6 +1253,15 @@ async def chat(
     # ── Server-side allowance gate (real numbers, never trusts the app) ──
     user_key, _email, is_prem = await _usage_identity(x_user_email, x_auth_token, x_device_id, rid)
     pool_req = "study" if (x_usage_pool or "").strip().lower() == "study" else "chat"
+    if is_prem:
+        # Hidden premium ceilings: every message counts (web-search ones too),
+        # and every photo (gallery upload or camera) counts on its own.
+        if not _premium_cap_take(user_key, "chat"):
+            raise _premium_cap_error(rid, "chat", user_key)
+        _n_imgs = _count_images_in_messages(request.get("messages"))
+        if _n_imgs and not _premium_cap_take(user_key, "image_in", _n_imgs):
+            _premium_cap_refund(user_key, "chat")
+            raise _premium_cap_error(rid, "image_in", user_key)
     snap = await usage.snapshot(user_key, pool_req, is_prem)
     if snap.get("exhausted"):
         log.info(f"[{rid}] /chat: {user_key} pool={snap['pool']} exhausted "
@@ -1626,6 +1720,12 @@ async def image(
 
     # 2. Per-user rate limit (protects your Pollinations credits).
     user_key, _email, _is_prem = await _usage_identity(x_user_email, x_auth_token, x_device_id, rid)
+    if _is_prem and not _premium_cap_take(user_key, "image_gen"):
+        log.warning(f"[{rid}] premium ceiling hit: {user_key} kind=image_gen "
+                    f"(cap {PREMIUM_CAPS.get('image_gen')}/day)")
+        raise HTTPException(status_code=429,
+                            detail={"error": "image_busy", "message": PREMIUM_CAP_MSG,
+                                    "request_id": rid})
     wait = _image_rate_check(user_key)
     if wait:
         log.info(f"[{rid}] /image: {user_key} rate limited, retry in {wait}s")
