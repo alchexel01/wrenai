@@ -165,6 +165,8 @@ async def _log_requests(request: Request, call_next):
         )
     dur_ms = int((time.time() - start) * 1000)
     response.headers["X-Request-ID"] = rid
+    # Browsers/viewers must never guess a different type for a response.
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
     log.info(
         f"[{rid}] <-- {request.method} {request.url.path} "
         f"{response.status_code} ({dur_ms}ms)"
@@ -870,13 +872,14 @@ def _premium_cap_refund(user_key: str, kind: str, n: int = 1):
 
 
 def _count_images_in_messages(messages) -> int:
-    """How many image parts the app attached to this chat request."""
-    n = 0
-    for m in (messages or []):
-        c = m.get("content") if isinstance(m, dict) else None
-        if isinstance(c, list):
-            n += sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
-    return n
+    """How many NEW photos this request carries. Only the last message counts:
+    the app keeps re-sending an earlier photo on later text-only turns, and
+    that must not be charged again."""
+    last = (messages or [None])[-1]
+    c = last.get("content") if isinstance(last, dict) else None
+    if isinstance(c, list):
+        return sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
+    return 0
 
 
 def _premium_cap_error(rid: str, kind: str, user_key: str) -> HTTPException:
@@ -1140,6 +1143,101 @@ async def _search_via_responses(messages: list, max_tokens, request: dict,
         headers={"X-Request-ID": rid, **_usage_headers(snap)})
 
 
+# ── Upload safety: the server only accepts real PHOTOS ───────────────────
+# The only way a user can send a file in is a photo inside a /chat message
+# (gallery upload or camera) and a voice clip to /transcribe. Nothing the app
+# says about a file's type is trusted: the bytes are decoded and checked
+# against the real file signature, so a script / PDF / SVG / zip renamed to
+# .jpg is refused. Nothing is stored or executed here - files are forwarded
+# to the AI provider as data and forgotten.
+#   UPLOAD_IMAGE_MAX_BYTES           biggest photo accepted (default 6 MB)
+#   UPLOAD_IMAGES_MAX_PER_REQUEST    photos per chat request (default 4)
+#   UPLOAD_AUDIO_MAX_BYTES           biggest voice clip (default 10 MB)
+import base64 as _b64
+import io as _io
+import re as _re_up
+
+_UPLOAD_IMAGE_MAX_BYTES = _cap_env("UPLOAD_IMAGE_MAX_BYTES", 6 * 1024 * 1024) or 6 * 1024 * 1024
+_UPLOAD_IMAGES_MAX_PER_REQUEST = _cap_env("UPLOAD_IMAGES_MAX_PER_REQUEST", 4) or 4
+_UPLOAD_AUDIO_MAX_BYTES = _cap_env("UPLOAD_AUDIO_MAX_BYTES", 10 * 1024 * 1024) or 10 * 1024 * 1024
+_SAFE_IMAGE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/gif")   # no SVG, no HEIC, no PDF
+
+
+def _image_magic_ok(raw: bytes, mime: str) -> bool:
+    if mime == "image/jpeg":
+        return raw[:3] == b"\xff\xd8\xff"
+    if mime == "image/png":
+        return raw[:8] == b"\x89PNG\r\n\x1a\n"
+    if mime == "image/gif":
+        return raw[:6] in (b"GIF87a", b"GIF89a")
+    if mime == "image/webp":
+        return raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    return False
+
+
+def _audio_magic_ok(raw: bytes) -> bool:
+    return (raw[4:8] == b"ftyp"                      # m4a / mp4 / 3gp (what the app records)
+            or raw[:4] == b"RIFF"                    # wav
+            or raw[:4] == b"OggS" or raw[:4] == b"fLaC"
+            or raw[:3] == b"ID3" or raw[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf1")
+            or raw[:4] == b"\x1aE\xdf\xa3")          # webm
+
+
+def _upload_rejected(rid: str, status: int, why: str) -> HTTPException:
+    log.warning(f"[{rid}] upload rejected: {why}")
+    return HTTPException(status_code=status,
+                         detail={"error": "invalid_upload", "message": "Only photos can be uploaded.",
+                                 "request_id": rid})
+
+
+def _validate_chat_uploads(messages, rid: str) -> int:
+    """Every attachment in a /chat body must be a genuine jpeg/png/webp/gif sent
+    inline as base64. Remote URLs, other part types (files, audio...) and
+    anything whose bytes do not match its claimed type are refused.
+    Returns how many images were checked."""
+    n = 0
+    for m in (messages or []):
+        c = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(c, list):
+            continue
+        for part in c:
+            ptype = part.get("type") if isinstance(part, dict) else None
+            if ptype == "text":
+                continue
+            if ptype != "image_url":
+                raise _upload_rejected(rid, 415, f"part type {str(ptype)[:30]!r} not allowed")
+            iu = part.get("image_url")
+            url = iu.get("url") if isinstance(iu, dict) else iu
+            if not isinstance(url, str) or not url.startswith("data:image/"):
+                raise _upload_rejected(rid, 415, "image is not an inline data: image")
+            head, sep, b64 = url.partition(";base64,")
+            mime = head[5:].lower()
+            if not sep or mime not in _SAFE_IMAGE_TYPES:
+                raise _upload_rejected(rid, 415, f"image type {mime[:30]!r} not allowed")
+            n += 1
+            if n > _UPLOAD_IMAGES_MAX_PER_REQUEST:
+                raise _upload_rejected(rid, 413, "too many images in one request")
+            if len(b64) * 3 // 4 > _UPLOAD_IMAGE_MAX_BYTES + 4:
+                raise _upload_rejected(rid, 413, "image too large")
+            try:
+                raw = _b64.b64decode(b64, validate=True)
+            except Exception:
+                raise _upload_rejected(rid, 400, "image is not valid base64")
+            if len(raw) > _UPLOAD_IMAGE_MAX_BYTES or not _image_magic_ok(raw, mime):
+                raise _upload_rejected(rid, 415, "image bytes do not match a real photo")
+            try:                                        # extra check when Pillow is installed
+                from PIL import Image as _PILImg
+                with _PILImg.open(_io.BytesIO(raw)) as _im:
+                    if (_im.format or "").upper() not in ("JPEG", "PNG", "WEBP", "GIF"):
+                        raise ValueError("format")
+                    _im.verify()
+            except ImportError:
+                pass
+            except Exception:
+                raise _upload_rejected(rid, 415, "image could not be decoded")
+    return n
+
+
 @app.post("/chat")
 async def chat(
     request: dict,
@@ -1180,6 +1278,9 @@ async def chat(
         log.error(f"[{rid}] /chat: server has no OpenAI API keys configured")
         raise HTTPException(status_code=500,
                              detail={"error": "server missing OpenAI API keys", "request_id": rid})
+
+    # Photos only, and only real ones (see _validate_chat_uploads).
+    _validate_chat_uploads(request.get("messages"), rid)
 
     # Must come off BEFORE the body is copied below: it is an app-side flag,
     # not an OpenAI parameter.
@@ -1463,7 +1564,19 @@ async def transcribe(
         raise HTTPException(status_code=500,
                              detail={"error": "server missing Groq API keys", "request_id": rid})
 
-    audio_bytes = await file.read()
+    audio_bytes = await file.read(_UPLOAD_AUDIO_MAX_BYTES + 1)
+    if len(audio_bytes) > _UPLOAD_AUDIO_MAX_BYTES:
+        raise HTTPException(status_code=413,
+                            detail={"error": "audio_too_large", "request_id": rid})
+    if len(audio_bytes) < 64 or not _audio_magic_ok(audio_bytes):
+        log.warning(f"[{rid}] /transcribe: rejected, bytes are not an audio clip")
+        raise HTTPException(status_code=415,
+                            detail={"error": "invalid_upload", "request_id": rid})
+    # The caller may not pick the model (cost) or a odd output format.
+    if model not in ("whisper-large-v3-turbo", "whisper-large-v3"):
+        model = "whisper-large-v3-turbo"
+    if response_format not in ("text", "json"):
+        response_format = "text"
     log.info(f"[{rid}] /transcribe: {len(audio_bytes)} bytes, model={model}")
 
     attempts = len(groq_pool)
@@ -1477,7 +1590,7 @@ async def transcribe(
                 resp = await client.post(
                     GROQ_TRANSCRIBE_URL,
                     headers={"Authorization": f"Bearer {key}"},
-                    files={"file": (file.filename, audio_bytes, file.content_type)},
+                    files={"file": ("clip.m4a", audio_bytes, "audio/m4a")},
                     data={"model": model, "response_format": response_format},
                 )
         except httpx.RequestError as e:
@@ -1757,9 +1870,10 @@ async def image(
                             detail={"error": "image_upstream_unreachable", "request_id": rid})
 
     ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-    if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 1000:
+    if (resp.status_code == 200 and ctype in _SAFE_IMAGE_TYPES and len(resp.content) > 1000
+            and _image_magic_ok(resp.content[:16], ctype)):
         return Response(content=resp.content, media_type=ctype,
-                        headers={"Cache-Control": "no-store"})
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     body_text = (resp.text or "")[:300] if not ctype.startswith("image/") else ""
     log.warning(f"[{rid}] /image: Pollinations HTTP {resp.status_code} ctype={ctype!r} "
